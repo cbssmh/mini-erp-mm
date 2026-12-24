@@ -9,7 +9,7 @@ This is a learning and portfolio project for modeling an ERP-style procurement w
 - PostgreSQL transaction handling with `SELECT ... FOR UPDATE` for goods receipt processing.
 - Application validation plus database `CHECK` and `UNIQUE` constraints.
 - JWT authentication with Redis-backed active-session validation.
-- Twelve integration tests against a real PostgreSQL and Redis Compose environment.
+- Integration tests for concurrency, rollback, invalid input and lost database connections, against real PostgreSQL and Redis.
 - Docker Compose local execution, service health checks, Nginx path routing, and a configured GitHub Actions workflow.
 
 ## Business Workflow
@@ -38,27 +38,19 @@ Current scope rules:
 
 ## Architecture
 
-```text
-Browser
-  |
-  v
-Nginx (:80)
-  |-- /auth/* -> FastAPI auth-service
-  |-- /inv/*  -> Express inventory-service
-  `-- /       -> static frontend
-
-auth-service
-  |-- PostgreSQL users table
-  `-- Redis session:{username}
-
-inventory-service
-  |-- PostgreSQL procurement and inventory tables
-  `-- Redis active-session validation
+```mermaid
+flowchart LR
+    B[Browser] --> N["Nginx (127.0.0.1:80)"]
+    N -->|/| F[Static frontend]
+    N -->|/auth/| A["auth-service (FastAPI)"]
+    N -->|/inv/| I["inventory-service (Express)"]
+    A --> P[(PostgreSQL)]
+    I --> P
+    A --> R[(Redis sessions)]
+    I --> R
 ```
 
 The backend is separated into two services by responsibility and executed together through Docker Compose. Both services use the same PostgreSQL database; this is not a fully data-independent microservice architecture. Nginx provides the single local HTTP entry point and path-based routing.
-
-An [existing architecture diagram](docs/diagram.pdf) is included from the original project. Its current structural alignment has not been revalidated in this documentation update.
 
 ## Key Engineering Improvements
 
@@ -97,17 +89,30 @@ The auth and inventory services use the same `JWT_SECRET`. Missing headers, malf
 
 This is authentication and active-session validation, not role-based authorization. RBAC and refresh tokens are out of scope.
 
+## Failure Handling
+
+| Situation | Behaviour |
+| --- | --- |
+| Many receipt requests for one PO at once | One succeeds, the others get `409`. |
+| An error in the middle of a receipt | The whole receipt is rolled back. |
+| Database connection lost | The service stays up and reconnects on the next request. |
+| A container process exits | Compose restarts it (`restart: unless-stopped`). |
+| Redis unavailable | Protected requests get `503`. |
+| Invalid input | `400` or `409`, without internal details. |
+
 ## Testing
 
-The integration suite currently contains **12 tests** and is run against real PostgreSQL and Redis services, not database mocks.
+The integration tests use real PostgreSQL and Redis services, not database mocks.
 
 | Area | Covered scenarios |
 | --- | --- |
 | Workflow | PR -> PO -> GR -> inventory, duplicate PO, duplicate GR, missing resources |
-| Consistency | zero/negative quantity, database checks and uniqueness, forced rollback |
-| Authentication | missing token, invalid JWT, absent Redis session, real login token, unauthenticated health endpoints |
+| Consistency | concurrent GR, forced rollback, database checks and uniqueness |
+| Input | invalid quantities, prices and dates, broken JSON, invalid or duplicate accounts |
+| Failure | database connections terminated while the service runs |
+| Authentication | missing token, invalid JWT, absent Redis session, real login token, health endpoints |
 
-The rollback test temporarily creates a PostgreSQL trigger that fails the material update. It then confirms that the GR is absent, the PO remains `OPEN`, and stock remains unchanged.
+The tests wipe tables only in a separate `<DB_NAME>_test` database, which they create themselves. Test accounts created through auth-service are deleted afterwards.
 
 ## Local Setup
 
@@ -146,6 +151,8 @@ Reset the local database:
 docker compose down -v
 ```
 
+PostgreSQL 17 uses a new volume (`db_data_pg17`). Data from an earlier PostgreSQL 14 volume is not migrated, but the old volume is not deleted.
+
 `-v` deletes the PostgreSQL volume and all local data. `db/init.sql` is applied only when PostgreSQL initializes a new volume; it is not a migration mechanism for an existing volume.
 
 ## CI
@@ -183,7 +190,9 @@ It uses local Compose services and placeholder environment values only. This rep
 ## Limitations
 
 - Local Docker Compose execution only; no production deployment record.
-- No role-based authorization or refresh tokens.
+- No role-based authorization or refresh tokens: anyone who can reach the app can register and use every feature. It is therefore bound to `127.0.0.1`.
+- No login attempt limit.
+- Unit price is recorded but `avg_price` is not recalculated, and a PR stays `CREATED`.
 - No partial receipt, approval workflow, or stock movement ledger.
 - No migration tool; schema initialization applies only to a new database volume.
 - Shared PostgreSQL database between services.
