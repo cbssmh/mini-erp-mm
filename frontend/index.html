@@ -14,7 +14,7 @@
 </head>
 <body>
 
-    <h2 class="mb-4">Mini ERP 시스템 (SAP MM 기반)</h2>
+    <h2 class="mb-4">Mini ERP 구매·입고 시스템</h2>
 <!-- =============================
      0. 회원가입(Register)
 ============================== -->
@@ -22,28 +22,12 @@
     <div class="card-header bg-dark text-white">회원가입(Register)</div>
     <div class="card-body">
         <input id="reg-username" class="form-control mb-2" placeholder="아이디">
-        <input id="reg-password" type="password" class="form-control mb-2" placeholder="비밀번호">
+        <input id="reg-password" type="password" class="form-control mb-2" placeholder="비밀번호 (8자 이상)">
         <button class="btn btn-dark" onclick="registerUser()">회원가입</button>
         <p id="reg-result" class="mt-2"></p>
     </div>
 </div>
 
-<script>
-    async function registerUser() {
-        const res = await fetch("/auth/register", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({
-                username: document.getElementById("reg-username").value,
-                password: document.getElementById("reg-password").value
-            })
-        });
-
-        const data = await res.json();
-        document.getElementById("reg-result").innerText = 
-            data.message ? "회원가입 성공" : "회원가입 실패";
-    }
-</script>
 
     <!-- =============================
         1. 로그인
@@ -134,118 +118,76 @@
 <script>
     let token = null;
 
-    function inventoryHeaders() {
-        if (!token) {
-            return null;
-        }
+    const value = (id) => document.getElementById(id).value;
+    const show = (id, text) => { document.getElementById(id).innerText = text; };
 
-        return {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`
-        };
-    }
+    // Shows what the server actually answered: success text only for a 2xx response.
+    async function call(resultId, path, body, onSuccess) {
+        const headers = {};
+        if (body) headers["Content-Type"] = "application/json";
+        if (token) headers["Authorization"] = `Bearer ${token}`;
 
-    async function login() {
-        const res = await fetch("/auth/login", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({
-                username: document.getElementById("login-username").value,
-                password: document.getElementById("login-password").value
-            })
-        });
-
-        const data = await res.json();
-        if (data.token) {
-            token = data.token;
-            document.getElementById("login-result").innerText = "로그인 성공!";
-        } else {
-            document.getElementById("login-result").innerText = "로그인 실패!";
+        show(resultId, "처리 중...");
+        try {
+            const res = await fetch(path, {
+                method: body ? "POST" : "GET",
+                headers,
+                body: body ? JSON.stringify(body) : undefined
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                show(resultId, `실패 (${res.status}): ${data.message || data.detail || "서버에 연결할 수 없습니다."}`);
+                return;
+            }
+            show(resultId, onSuccess(data));
+        } catch (error) {
+            show(resultId, "실패: 서버에 연결할 수 없습니다.");
         }
     }
 
-    async function createPR() {
-        const headers = inventoryHeaders();
-        if (!headers) {
-            document.getElementById("pr-result").innerText = "로그인이 필요합니다.";
-            return;
-        }
-
-        const res = await fetch("/inv/pr", {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                material_id: parseInt(document.getElementById("pr-material").value),
-                quantity: parseInt(document.getElementById("pr-qty").value),
-                unit_price: parseFloat(document.getElementById("pr-price").value),
-                department: document.getElementById("pr-dept").value
-            })
-        });
-
-        document.getElementById("pr-result").innerText = "PR 생성 완료";
+    function registerUser() {
+        return call("reg-result", "/auth/register",
+            { username: value("reg-username"), password: value("reg-password") },
+            () => "회원가입 성공");
     }
 
-    async function getPR() {
-        const headers = inventoryHeaders();
-        if (!headers) {
-            document.getElementById("pr-list").innerText = "로그인이 필요합니다.";
-            return;
-        }
-
-        const res = await fetch("/inv/pr", {headers});
-        const data = await res.json();
-        document.getElementById("pr-list").innerText = JSON.stringify(data, null, 2);
+    function login() {
+        token = null;
+        return call("login-result", "/auth/login",
+            { username: value("login-username"), password: value("login-password") },
+            (data) => { token = data.token; return "로그인 성공!"; });
     }
 
-    async function createPO() {
-        const headers = inventoryHeaders();
-        if (!headers) {
-            document.getElementById("po-result").innerText = "로그인이 필요합니다.";
-            return;
-        }
-
-        const res = await fetch("/inv/po", {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                pr_id: parseInt(document.getElementById("po-pr-id").value),
-                vendor_id: parseInt(document.getElementById("po-vendor").value),
-                expected_date: document.getElementById("po-date").value
-            })
-        });
-
-        document.getElementById("po-result").innerText = "PO 생성 완료";
+    function createPR() {
+        return call("pr-result", "/inv/pr", {
+            material_id: Number(value("pr-material")),
+            quantity: Number(value("pr-qty")),
+            unit_price: Number(value("pr-price")),
+            department: value("pr-dept")
+        }, (data) => `PR 생성 완료 (pr_id: ${data.pr_id})`);
     }
 
-    async function receiveGoods() {
-        const headers = inventoryHeaders();
-        if (!headers) {
-            document.getElementById("gr-result").innerText = "로그인이 필요합니다.";
-            return;
-        }
-
-        const res = await fetch("/inv/gr", {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                po_id: parseInt(document.getElementById("gr-po-id").value),
-                received_quantity: parseInt(document.getElementById("gr-qty").value)
-            })
-        });
-
-        document.getElementById("gr-result").innerText = "입고 처리 완료";
+    function getPR() {
+        return call("pr-list", "/inv/pr", null, (data) => JSON.stringify(data, null, 2));
     }
 
-    async function getInventory() {
-        const headers = inventoryHeaders();
-        if (!headers) {
-            document.getElementById("inv-list").innerText = "로그인이 필요합니다.";
-            return;
-        }
+    function createPO() {
+        return call("po-result", "/inv/po", {
+            pr_id: Number(value("po-pr-id")),
+            vendor_id: Number(value("po-vendor")),
+            expected_date: value("po-date")
+        }, (data) => `PO 생성 완료 (po_id: ${data.po_id})`);
+    }
 
-        const res = await fetch("/inv/inventory", {headers});
-        const data = await res.json();
-        document.getElementById("inv-list").innerText = JSON.stringify(data, null, 2);
+    function receiveGoods() {
+        return call("gr-result", "/inv/gr", {
+            po_id: Number(value("gr-po-id")),
+            received_quantity: Number(value("gr-qty"))
+        }, () => "입고 처리 완료");
+    }
+
+    function getInventory() {
+        return call("inv-list", "/inv/inventory", null, (data) => JSON.stringify(data, null, 2));
     }
 </script>
 
