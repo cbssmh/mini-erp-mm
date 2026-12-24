@@ -2,12 +2,20 @@ from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import psycopg2
+import psycopg2.errors
 import redis
 import jwt
 import datetime
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from passlib.hash import bcrypt
 import os
+from contextlib import contextmanager
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+MAX_USERNAME = 50          # users.username VARCHAR(50)
+MIN_PASSWORD = 8
+MAX_PASSWORD_BYTES = 72    # bcrypt ignores everything after 72 bytes
 
 # -------------------------
 # 환경 변수
@@ -34,9 +42,20 @@ def get_db():
         host=DB_HOST,
         user=DB_USER,
         password=DB_PASSWORD,
-        dbname=DB_NAME
+        dbname=DB_NAME,
+        connect_timeout=5
     )
     return conn
+
+@contextmanager
+def db_cursor():
+    """Commit on success, roll back on error, and always close the connection."""
+    conn = get_db()
+    try:
+        with conn, conn.cursor() as cur:
+            yield cur
+    finally:
+        conn.close()
 
 # -------------------------
 # Redis 연결
@@ -62,6 +81,15 @@ def health():
 
 security = HTTPBearer()
 
+
+def unavailable(request: Request, exc: Exception):
+    print(f"Dependency unavailable: {exc}")
+    return JSONResponse(status_code=503, content={"detail": "Service temporarily unavailable"})
+
+
+app.add_exception_handler(psycopg2.OperationalError, unavailable)
+app.add_exception_handler(redis.exceptions.ConnectionError, unavailable)
+
 # -------------------------
 # 요청 모델
 # -------------------------
@@ -80,7 +108,7 @@ class LoginRequest(BaseModel):
 def create_token(username: str):
     payload = {
         "username": username,
-        "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=6)
+        "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6)
     }
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
     return token
@@ -91,17 +119,20 @@ def create_token(username: str):
 # -------------------------
 @app.post("/register")
 def register(data: RegisterRequest):
-    conn = get_db()
-    cur = conn.cursor()
+    username = data.username
+    if not username or username != username.strip() or len(username) > MAX_USERNAME:
+        raise HTTPException(status_code=400, detail=f"Username must be 1-{MAX_USERNAME} characters without surrounding spaces")
+    if len(data.password) < MIN_PASSWORD or len(data.password.encode()) > MAX_PASSWORD_BYTES:
+        raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD} characters and at most {MAX_PASSWORD_BYTES} bytes")
 
     hashed_pw = bcrypt.hash(data.password)
 
-    cur.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s)", 
-                (data.username, hashed_pw))
-    conn.commit()
-
-    cur.close()
-    conn.close()
+    try:
+        with db_cursor() as cur:
+            cur.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s)",
+                        (username, hashed_pw))
+    except psycopg2.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Username already exists")
 
     return {"message": "Registered successfully."}
 
@@ -111,18 +142,13 @@ def register(data: RegisterRequest):
 # -------------------------
 @app.post("/login")
 def login(data: LoginRequest):
-    conn = get_db()
-    cur = conn.cursor()
+    with db_cursor() as cur:
+        cur.execute("SELECT password_hash FROM users WHERE username=%s",
+                    (data.username,))
+        user = cur.fetchone()
 
-    cur.execute("SELECT user_id, password_hash FROM users WHERE username=%s", 
-                (data.username,))
-    user = cur.fetchone()
-
-    if not user:
-        raise HTTPException(status_code=400, detail="Invalid username or password")
-
-    user_id, pw_hash = user
-    if not bcrypt.verify(data.password, pw_hash):
+    too_long = len(data.password.encode()) > MAX_PASSWORD_BYTES
+    if not user or too_long or not bcrypt.verify(data.password, user[0]):
         raise HTTPException(status_code=400, detail="Invalid username or password")
 
     token = create_token(data.username)
