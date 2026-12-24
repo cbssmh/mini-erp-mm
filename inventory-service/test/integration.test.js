@@ -1,7 +1,47 @@
 const assert = require("node:assert/strict");
 const { after, afterEach, before, test } = require("node:test");
 const { once } = require("node:events");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { Client } = require("pg");
+
+// Tests wipe tables, so they only ever run against a separate "<name>_test" database.
+const devDatabase = process.env.DB_NAME;
+const testDatabase = `${devDatabase}_test`;
+process.env.DB_NAME = testDatabase;
 const { app, closeRedis, pool, redisClient } = require("../app");
+
+async function withClient(database, work) {
+  const client = new Client({
+    host: process.env.DB_HOST || "db",
+    port: Number(process.env.DB_PORT || 5432),
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database,
+  });
+  await client.connect();
+  try {
+    return await work(client);
+  } finally {
+    await client.end();
+  }
+}
+
+async function prepareTestDatabase() {
+  await withClient(devDatabase, async (client) => {
+    const found = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [testDatabase]);
+    if (found.rowCount === 0) {
+      await client.query(`CREATE DATABASE "${testDatabase.replaceAll('"', '""')}"`);
+    }
+  });
+
+  const schema = readFileSync(path.join(__dirname, "../../db/init.sql"), "utf8");
+  await withClient(testDatabase, async (client) => {
+    await client.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
+    await client.query(schema);
+    await client.query("TRUNCATE TABLE material, vendor RESTART IDENTITY CASCADE");
+  });
+}
 
 let server;
 let baseUrl;
@@ -65,12 +105,7 @@ async function createPurchaseRequisition(materialId, quantity = 5) {
     department: "QA",
   });
   assert.equal(result.response.status, 200);
-
-  const pr = await pool.query(
-    "SELECT pr_id FROM purchase_requisition WHERE material_id = $1",
-    [materialId]
-  );
-  return pr.rows[0].pr_id;
+  return result.body.pr_id;
 }
 
 async function createPurchaseOrder(prId, vendorId) {
@@ -80,9 +115,7 @@ async function createPurchaseOrder(prId, vendorId) {
     expected_date: "2026-12-31",
   });
   assert.equal(result.response.status, 200);
-
-  const po = await pool.query("SELECT po_id FROM purchase_order WHERE pr_id = $1", [prId]);
-  return po.rows[0].po_id;
+  return result.body.po_id;
 }
 
 function assertErrorResponse(result, status) {
@@ -92,6 +125,7 @@ function assertErrorResponse(result, status) {
 }
 
 before(async () => {
+  await prepareTestDatabase();
   server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -115,6 +149,11 @@ afterEach(async () => {
 
 after(async () => {
   await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  // auth-service writes users to the development database, so remove what the tests made.
+  await withClient(devDatabase, (client) =>
+    client.query("DELETE FROM users WHERE username LIKE $1", [`${username}%`])
+  );
+  await redisClient.del(`session:${username}`);
   await closeRedis();
   await pool.end();
 });
@@ -376,4 +415,87 @@ test("database constraints reject invalid quantity, stock, and duplicate relatio
     pool.query("INSERT INTO goods_receipt (po_id, received_quantity) VALUES ($1, 0)", [po.rows[0].po_id]),
     { code: "23514" }
   );
+});
+
+test("concurrent GR requests for one PO increase stock exactly once", async () => {
+  const { materialId, vendorId } = await createMaterialAndVendor(10);
+  const prId = await createPurchaseRequisition(materialId, 5);
+  const poId = await createPurchaseOrder(prId, vendorId);
+
+  const results = await Promise.all(
+    Array.from({ length: 20 }, () => request("/gr", { po_id: poId, received_quantity: 5 }))
+  );
+  const statuses = results.map((result) => result.response.status).sort();
+  assert.deepEqual(statuses, [200, ...Array(19).fill(409)]);
+
+  const material = await pool.query("SELECT current_stock FROM material WHERE material_id = $1", [materialId]);
+  assert.equal(material.rows[0].current_stock, 15);
+});
+
+test("invalid values are rejected with 400 and nothing is stored", async () => {
+  const { materialId, vendorId } = await createMaterialAndVendor();
+  const valid = { material_id: materialId, quantity: 5, unit_price: 100, department: "QA" };
+
+  for (const change of [
+    { unit_price: -100 },
+    { unit_price: 0 },
+    { unit_price: 1e12 },
+    { unit_price: "100" },
+    { quantity: 3000000000 },
+    { department: "x".repeat(51) },
+  ]) {
+    assertErrorResponse(await request("/pr", { ...valid, ...change }), 400);
+  }
+  for (const expected_date of ["2026-02-30", "tomorrow", 20261231]) {
+    assertErrorResponse(await request("/po", { pr_id: 1, vendor_id: vendorId, expected_date }), 400);
+  }
+
+  const count = await pool.query("SELECT COUNT(*) FROM purchase_requisition");
+  assert.equal(Number(count.rows[0].count), 0);
+});
+
+test("an empty expected date is stored as NULL", async () => {
+  const { materialId, vendorId } = await createMaterialAndVendor();
+  const prId = await createPurchaseRequisition(materialId);
+  const result = await request("/po", { pr_id: prId, vendor_id: vendorId, expected_date: "" });
+  assert.equal(result.response.status, 200);
+
+  const po = await pool.query("SELECT expected_date FROM purchase_order WHERE po_id = $1", [result.body.po_id]);
+  assert.equal(po.rows[0].expected_date, null);
+});
+
+test("broken JSON returns a JSON error without internal details", async () => {
+  const response = await fetch(`${baseUrl}/pr`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+    body: "{bad",
+  });
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).error, "INVALID_REQUEST");
+});
+
+test("registration rejects empty, too long and duplicate accounts", async () => {
+  const register = (name, pass) =>
+    fetch(`${authServiceUrl}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: name, password: pass }),
+    });
+
+  assert.equal((await register("", "")).status, 400);
+  assert.equal((await register(`${username}-short`, "1234567")).status, 400);
+  assert.equal((await register(`${username}-long`, "p".repeat(73))).status, 400);
+  assert.equal((await register("u".repeat(51), password)).status, 400);
+  assert.equal((await register(username, password)).status, 409);
+});
+
+test("the service keeps working after its database connections are cut", async () => {
+  assert.equal((await request("/inventory")).response.status, 200);
+
+  await withClient(devDatabase, (client) =>
+    client.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", [testDatabase])
+  );
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  assert.equal((await request("/inventory")).response.status, 200);
 });

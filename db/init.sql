@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS purchase_requisition (
     pr_id SERIAL PRIMARY KEY,
     material_id INTEGER REFERENCES material(material_id),
     quantity INTEGER NOT NULL CHECK (quantity > 0),
-    unit_price NUMERIC(10,2) NOT NULL,
+    unit_price NUMERIC(10,2) NOT NULL CHECK (unit_price > 0),
     department VARCHAR(50),
     status VARCHAR(20) DEFAULT 'CREATED',
     created_at TIMESTAMP DEFAULT NOW()
@@ -62,12 +62,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 
--- ===========================
--- 샘플 데이터 삽입(Optional)
--- 과제 테스트하기 쉽게 하기 위해 몇 개 넣어둠
--- 필요 없으면 삭제 가능
--- ===========================
-
+-- Sample data for trying the workflow locally.
 INSERT INTO material (material_name, unit, current_stock, avg_price)
 VALUES 
 ('Laptop', 'EA', 10, 800.00),

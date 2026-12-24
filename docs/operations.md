@@ -37,6 +37,8 @@ The database, Redis, auth service, and inventory service expose Compose health c
 docker compose exec -T inventory-service npm test
 ```
 
+The tests use a separate `<DB_NAME>_test` database and do not wipe development data.
+
 ## Logs
 
 ```bash
@@ -72,6 +74,7 @@ The reset command deletes the PostgreSQL volume and all local data. Use it when 
 ## Known Operational Limits
 
 - Single-host Compose runtime only.
+- The proxy listens on `127.0.0.1` only.
 - Redis has no password configuration. Its port is not published to the host, but the setup is not production hardened.
 - No automated backup or restore process.
 - No metrics or alerting.
